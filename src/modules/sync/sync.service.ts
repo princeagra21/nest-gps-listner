@@ -2,13 +2,13 @@ import { Injectable, Logger, OnApplicationBootstrap, BeforeApplicationShutdown }
 import { ConfigService } from '@nestjs/config';
 import { Interval } from '@nestjs/schedule';
 import { CommonService } from '../common/common.service';
-import { ConnectionManagerService } from '../connection-manager/connection-manager.service';
+import { CacheService } from '../cache/cache.service';
 import Redis from 'ioredis';
-import { PrismaService } from '../sqlconnection/prisma.service';
+import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
-export class AutosyncService implements OnApplicationBootstrap, BeforeApplicationShutdown {
-    private readonly logger = new Logger(AutosyncService.name);
+export class SyncService implements OnApplicationBootstrap, BeforeApplicationShutdown {
+    private readonly logger = new Logger(SyncService.name);
     private redis: Redis;
     private isSyncing = false;
     private readonly DEVICE_IMEI_SET_KEY: string;
@@ -17,7 +17,7 @@ export class AutosyncService implements OnApplicationBootstrap, BeforeApplicatio
 
     constructor(
         private readonly commonService: CommonService,
-        private readonly connectionManager: ConnectionManagerService,
+        private readonly connectionManager: CacheService,
         private readonly prisma: PrismaService,
         private readonly configService: ConfigService,
     ) {
@@ -40,7 +40,7 @@ export class AutosyncService implements OnApplicationBootstrap, BeforeApplicatio
             return;
         }
 
-        this.logger.log('✅ AutoSync service using shared Redis connection');
+        this.logger.log('Starting initial data synchronization...');
         await this.syncInitialData();
     }
 
@@ -57,7 +57,7 @@ export class AutosyncService implements OnApplicationBootstrap, BeforeApplicatio
 
     // 3) GRACEFUL SHUTDOWN
     async beforeApplicationShutdown(signal?: string) {
-        this.logger.log(`⚠️ Application shutdown initiated (signal: ${signal}). Cleaning up AutoSync...`);
+        this.logger.log(`⚠️ Application shutdown initiated (signal: ${signal}). Cleaning up sync...`);
 
         try {
             // Wait for any ongoing sync to complete
@@ -70,9 +70,9 @@ export class AutosyncService implements OnApplicationBootstrap, BeforeApplicatio
                 }
             }
 
-            this.logger.log('✅ AutoSync cleanup completed (Redis connection managed by ConnectionManager)');
+            this.logger.log('✅ sync cleanup completed (Redis connection managed by ConnectionManager)');
         } catch (error) {
-            this.logger.error('Error during AutoSync shutdown:', error);
+            this.logger.error('Error during sync shutdown:', error);
         }
     }
 

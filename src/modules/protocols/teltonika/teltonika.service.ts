@@ -1,13 +1,11 @@
-import { Injectable, Inject } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Socket } from 'net';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
 import { BaseDecoder } from '../base/base-decoder.abstract';
 import { DecodedPacket, PacketType, DeviceData, LocationData } from '../base/decoder.interface';
 import { TeltonikaCodec, TeltonikaAVLRecord, TeltonikaPacket } from './teltonika.types';
 import { SocketWithMeta } from '@/types/socket-meta';
 import { CommonService } from '@/modules/common/common.service';
-import { DataForwarderService } from '@/modules/data-forwarder/data-forwarder.service';
+import { CommandsService } from '@/modules/commands/commands.service';
 
 @Injectable()
 export class TeltonikaService extends BaseDecoder {
@@ -19,12 +17,11 @@ export class TeltonikaService extends BaseDecoder {
   private static readonly IMEI_PACKET_LENGTH = 17; // 2 bytes length + 15 bytes IMEI
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    logger: ExtendedLoggerService,
-    private readonly dataForwarder: DataForwarderService,
-    private readonly commonService: CommonService,
+    commonService: CommonService,
+    commandService: CommandsService,
   ) {
-    super(logger);
+    const logger = new Logger(TeltonikaService.name);
+    super(logger, commonService, commandService);
   }
 
   /**
@@ -354,7 +351,7 @@ export class TeltonikaService extends BaseDecoder {
       if (teltonikaData && teltonikaData.recordCount !== undefined) {
         const ackBuffer = Buffer.alloc(4);
         ackBuffer.writeUInt32BE(teltonikaData.recordCount, 0);
-        
+
         this.logger.debug(`Generated Teltonika AVL ACK for ${teltonikaData.recordCount} records`);
         return ackBuffer;
       }
@@ -387,9 +384,9 @@ export class TeltonikaService extends BaseDecoder {
       const teltonikaData = packet.data as TeltonikaPacket;
       if (teltonikaData && teltonikaData.records && teltonikaData.records.length > 0) {
         const record = teltonikaData.records[0]; // Use first record
-        
+
         const isValid = this.isValidCoordinate(record.latitude, record.longitude);
-        
+
         deviceData.location = {
           latitude: record.latitude,
           longitude: record.longitude,
@@ -458,13 +455,13 @@ export class TeltonikaService extends BaseDecoder {
       // Teltonika command format using Codec 12
       // Structure: Preamble(4) + Data Length(4) + Codec ID(1) + Quantity(1) + 
       //            Command Type(1) + Command Size(4) + Command + Quantity(1) + CRC(4)
-      
+
       const commandBytes = Buffer.from(command, 'utf8');
       const commandSize = commandBytes.length;
-      
+
       // Calculate data length: Codec(1) + Qty1(1) + Type(1) + Size(4) + Command + Qty2(1)
       const dataLength = 1 + 1 + 1 + 4 + commandSize + 1;
-      
+
       const buffer = Buffer.alloc(8 + dataLength + 4); // Preamble + Length + Data + CRC
       let offset = 0;
 

@@ -1,29 +1,19 @@
-import { Injectable, OnModuleInit, Inject } from '@nestjs/common';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
-import { ConfigService } from '@nestjs/config';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
+import { Injectable, OnModuleInit, Inject, Logger } from '@nestjs/common';
 import { TcpServerService } from '../tcp-server/tcp-server.service';
-import { PrismaService } from '../sqlconnection/prisma.service';
-import { ConnectionManagerService } from '../connection-manager/connection-manager.service';
-import { CommonService } from '../common/common.service';
-import { bool, boolean } from 'joi';
+import { PrismaService } from '../prisma/prisma.service';
 
 @Injectable()
 export class ApiService implements OnModuleInit {
+    private readonly logger = new Logger(ApiService.name);
 
     constructor(
-        @Inject(WINSTON_MODULE_NEST_PROVIDER)
-        private readonly logger: ExtendedLoggerService,
         private readonly tcpServerService: TcpServerService,
-        private readonly configService: ConfigService,
         private readonly prisma: PrismaService,
-        private readonly connectionManager: ConnectionManagerService,
-        private readonly commonService: CommonService,
     ) { }
 
     async onModuleInit(): Promise<void> {
         try {
-            this.logger.log('✅ API Service initialized');
+            this.logger.log('✅ API initialized');
         } catch (error) {
             this.logger.error(
                 '❌ Failed to initialize API Service',

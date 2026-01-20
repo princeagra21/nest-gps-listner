@@ -68,4 +68,9 @@ export interface IProtocolDecoder {
    * Get the length of the next packet in buffer
    */
   getPacketLength(buffer: Buffer): number;
+
+  /**
+   * Process parsed data
+   */
+  processData(socket: Socket, parsedData: any, port: number): Promise<void>;
 }

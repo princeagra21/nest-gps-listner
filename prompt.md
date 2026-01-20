@@ -110,9 +110,9 @@ e:\2026\Listner-Nest/
 │       │   ├── data-forwarder.module.ts
 │       │   └── data-forwarder.service.ts  # Fire-and-forget HTTP POST forwarding
 │       │
-│       ├── autosync/              # Background Job Layer
-│       │   ├── autosync.module.ts
-│       │   └── autosync.service.ts  # Scheduled sync: IMEI list, status hash, commands
+│       ├── sync/              # Background Job Layer
+│       │   ├── sync.module.ts
+│       │   └── sync.service.ts  # Scheduled sync: IMEI list, status hash, commands
 │       │
 │       └── api/                   # HTTP API Layer
 │           ├── api.module.ts
@@ -647,17 +647,17 @@ async processData(socket: SocketWithMeta, parsedData: any, port: number) {
 
 ---
 
-### 7. **Background Jobs Layer** - `/autosync`
+### 7. **Background Jobs Layer** - `/sync`
 
 **Purpose**: Scheduled synchronization between PostgreSQL and Redis
 
 **Key Files**:
-- `autosync.service.ts` - Interval-based sync jobs
+- `sync.service.ts` - Interval-based sync jobs
 
 **Architecture Pattern**:
 ```typescript
 @Injectable()
-export class AutosyncService implements OnApplicationBootstrap, BeforeApplicationShutdown {
+export class SyncService implements OnApplicationBootstrap, BeforeApplicationShutdown {
   private redis: Redis;
   private isSyncing = false;
   
@@ -990,7 +990,7 @@ metrics.packetsProcessed.inc({
 });
 ```
 
-### Data Synchronization Flow (AutoSync)
+### Data Synchronization Flow (sync)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -1662,7 +1662,7 @@ this.logger.error('Error occurred', error.stack);
 **Structured message format**:
 ```typescript
 // Pattern: [Action] Details
-logger.log(`TCP Server started on port ${port} for protocol ${protocol}`);
+logger.log(`✅ TCP Server started on port ${port} for protocol ${protocol}`);
 logger.debug(`New connection from ${connectionId} on port ${port}`);
 logger.warn(`Device ${imei} not found in database`);
 ```

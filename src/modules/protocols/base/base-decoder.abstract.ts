@@ -1,18 +1,22 @@
 import { Socket } from 'net';
-import { Inject } from '@nestjs/common';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
-import { 
-  IProtocolDecoder, 
-  DecodedPacket, 
-  DeviceData, 
-  PacketType 
+import { Logger } from '@nestjs/common';
+import {
+  IProtocolDecoder,
+  DecodedPacket,
+  DeviceData,
+  PacketType
 } from './decoder.interface';
+import { CommonService } from '@/modules/common/common.service';
+import { SocketWithMeta } from '@/types/socket-meta';
+import { DeviceStatusPayload } from '@/types/devicestatus';
+import { CommandsService } from '@/modules/commands/commands.service';
 
 export abstract class BaseDecoder implements IProtocolDecoder {
-  protected logger: ExtendedLoggerService;
+  protected logger: Logger;
+  private readonly commonService: CommonService;
+  private readonly commandService: CommandsService;
   abstract readonly protocolName: string;
-  
+
   /**
    * Whether this protocol requires device validation from database
    * Set to false to bypass database validation and work in standalone mode
@@ -20,10 +24,13 @@ export abstract class BaseDecoder implements IProtocolDecoder {
   readonly requiresDeviceValidation: boolean = true;
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    logger: ExtendedLoggerService,
+    logger: Logger,
+    commonService: CommonService,
+    commandService: CommandsService,
   ) {
     this.logger = logger;
+    this.commonService = commonService;
+    this.commandService = commandService;
   }
 
   /**
@@ -40,6 +47,11 @@ export abstract class BaseDecoder implements IProtocolDecoder {
    * Transform decoded packet to standard device data format
    */
   abstract transformToDeviceData(packet: DecodedPacket): DeviceData | null;
+
+  /**
+   * Process parsed data - must be implemented by child classes
+   */
+  abstract processData(socket: Socket, parsedData: any, port: number): Promise<void>;
 
   /**
    * Check if buffer contains a complete packet
@@ -90,11 +102,11 @@ export abstract class BaseDecoder implements IProtocolDecoder {
     const degrees = Math.floor(value / 100);
     const minutes = value - degrees * 100;
     let coordinate = degrees + minutes / 60;
-    
+
     if (hemisphere === 'S' || hemisphere === 'W') {
       coordinate = -coordinate;
     }
-    
+
     return coordinate;
   }
 
@@ -102,8 +114,8 @@ export abstract class BaseDecoder implements IProtocolDecoder {
    * Validate GPS coordinates
    */
   protected isValidCoordinate(lat: number, lon: number): boolean {
-    return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && 
-           (lat !== 0 || lon !== 0);
+    return lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 &&
+      (lat !== 0 || lon !== 0);
   }
 
   /**
@@ -133,10 +145,83 @@ export abstract class BaseDecoder implements IProtocolDecoder {
    * Log successful decode
    */
   protected logDecode(packet: DecodedPacket): void {
-    this.logger.debug('Packet decoded successfully', {
-      protocol: this.protocolName,
-      type: packet.type,
-      imei: packet.imei,
-    });
+    this.logger.debug(
+      `Protocol: ${this.protocolName}, Type: ${packet.type}, IMEI: ${packet.imei}`
+    );
+  }
+
+  protected async validateIMEI(imei: string, socket: SocketWithMeta): Promise<boolean> {
+    if (imei && !socket.meta.isAuthorized) {
+      let isValidIMEI = await this.commonService.validateImei(imei);
+
+      // For new IMEIs, add to Redis set, just for debugging purpose
+      if (!isValidIMEI) {
+        this.commonService.addDeviceImei(imei);
+        isValidIMEI = true;
+      }
+
+      if (isValidIMEI) {
+        socket.meta.imei = imei;
+        socket.meta.isAuthorized = true;
+      } else {
+        this.logger.warn(`Unknown IMEI, Closing connection...`);
+        socket.destroy();
+        return false;
+      }
+    }
+
+    return socket.meta.isAuthorized;
+  }
+
+  protected async updateDeviceLiveStatus(payload: DeviceStatusPayload): Promise<void> {
+    await this.commonService.updateDeviceLiveStatus(payload);
+  }
+
+
+  protected async sendPendingCommands(
+    deviceData: any,
+    socket: SocketWithMeta,
+    encodeCommand: (command: string, serialNumber?: number) => Buffer | null
+  ): Promise<void> {
+    try {
+      const commands = await this.commandService.getDeviceCommands(deviceData.imei);
+
+      if (commands.length === 0) {
+        this.logger.debug(`No pending commands for IMEI: ${deviceData.imei}`);
+        return;
+      }
+
+      for (const cmd of commands) {
+        try {
+          this.logger.log(`Sending Command: ${cmd.command}`);
+
+          const commandBuffer = encodeCommand(cmd.command);
+
+          if (!commandBuffer) {
+            this.logger.warn(`Failed to encode command: ${cmd.command}`);
+            continue;
+          }
+
+          await new Promise<void>((resolve, reject) => {
+            socket.write(commandBuffer, (error) => {
+              if (error) {
+                this.logger.error('Failed to send command to device', error.message);
+                reject(error);
+              } else {
+                this.logger.log(`✅ Command sent to device: ${cmd.command}`);
+                resolve();
+              }
+            });
+          });
+
+          // Remove command after successful send
+          await this.commandService.removeDeviceCommand(deviceData.imei, cmd.id);
+        } catch (error) {
+          this.logger.error('Error sending command', (error as Error).stack);
+        }
+      }
+    } catch (error) {
+      this.logger.error('Error retrieving pending commands', (error as Error).stack);
+    }
   }
 }

@@ -1,6 +1,6 @@
 import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { TcpServerService } from '../tcp-server/tcp-server.service';
-import { ConnectionManagerService } from '../connection-manager/connection-manager.service';
+import { CacheService } from '../cache/cache.service';
 import { ApiService } from './api.service';
 import { ConfigService } from '@nestjs/config';
 import { BearerAuthGuard } from './guard/bearer-auth.guard';

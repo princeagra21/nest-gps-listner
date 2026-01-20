@@ -1,13 +1,11 @@
-import { Injectable, Inject } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Socket } from 'net';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
 import { BaseDecoder } from '../base/base-decoder.abstract';
 import { DecodedPacket, PacketType, DeviceData, LocationData } from '../base/decoder.interface';
 import { GT06MessageType, GT06_START_BIT, GT06_START_BIT_LONG, GT06LocationInfo, GT06StatusInfo } from './gt06.types';
 import { SocketWithMeta } from '@/types/socket-meta';
 import { CommonService } from '@/modules/common/common.service';
-import { DataForwarderService } from '@/modules/data-forwarder/data-forwarder.service';
+import { CommandsService } from '@/modules/commands/commands.service';
 
 @Injectable()
 export class GT06Service extends BaseDecoder {
@@ -19,13 +17,11 @@ export class GT06Service extends BaseDecoder {
   private static readonly SERIAL_NUMBER_LENGTH = 2;
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    logger: ExtendedLoggerService,
-    private readonly dataForwarder: DataForwarderService,
-    private readonly commonService: CommonService,
-    
+    commonService: CommonService,
+    commandService: CommandsService,
   ) {
-    super(logger);
+    const logger = new Logger(GT06Service.name);
+    super(logger, commonService, commandService);
   }
 
   /**
@@ -427,10 +423,7 @@ export class GT06Service extends BaseDecoder {
       ackBuffer[offset] = 0x0d;
       ackBuffer[offset + 1] = 0x0a;
 
-      this.logger.debug(`Generated ACK for packet type ${packet.type}`, {
-        serial: serialNumber,
-        ack: ackBuffer.toString('hex'),
-      });
+      this.logger.debug(`Generated ACK for packet type ${packet.type}, Sr. ${serialNumber}, ACK: ${ackBuffer.toString('hex')}`);
 
       return ackBuffer;
     } catch (error) {
@@ -445,6 +438,7 @@ export class GT06Service extends BaseDecoder {
    */
   transformToDeviceData(packet: DecodedPacket): DeviceData | null {
     if (!packet.imei && packet.type !== PacketType.LOCATION && packet.type !== PacketType.ALARM) {
+      console.log(`Skipping device data for packet without IMEI: ${packet.type}`);
       return null;
     }
 
@@ -514,49 +508,32 @@ export class GT06Service extends BaseDecoder {
     parsedData: { packetsProcessed: number; packetTypes: string[]; deviceData: any[] },
     port: number,
   ): Promise<void> {
-
-    console.log('Inside GT06Service processData method');
     try {
       
       // Process each device data packet
       for (const deviceData of parsedData.deviceData) {
         if (deviceData) {
 
-            if(deviceData.packetType === PacketType.LOGIN){                
-               const isimeivalid = await this.commonService.validateImei(deviceData.imei);              
-                if(!isimeivalid){                    
-                    socket.destroy();
-                    return;
-                }
-                socket.meta.imei = deviceData.imei;
-                socket.meta.lastPacketAt = new Date();
-                socket.meta.isAuthorized = true;
-                await this.commonService.updateDeviceLiveStatus({
+            if(deviceData.packetType === PacketType.LOGIN){
+                await this.updateDeviceLiveStatus({
                   imei: deviceData.imei,
                   status: 'CONNECTED',
                   updatedAt: new Date(),
                 });
-                let commands =  await this.commonService.getDeviceCommands(deviceData.imei);
-                console.log('Pending Commands:',commands);
-                for(const cmd of commands)
-                {
-                    await this.sendCommand(socket,cmd.command);
-                    await this.commonService.removeDeviceCommand(deviceData.imei,cmd.id);
-                }
+                await this.sendPendingCommands(deviceData, socket, this.encodeCommand.bind(this));
             }
             if(deviceData.packetType === PacketType.HEARTBEAT && socket.meta.isAuthorized)
             {
-                await this.commonService.updateDeviceLiveStatus({
+                await this.updateDeviceLiveStatus({
                   imei: socket.meta.imei!,
                   status: 'CONNECTED',
                   updatedAt: new Date(),
                 });
             }
 
-            console.log('GT06 Device Data:', deviceData);
             if(deviceData.packetType === PacketType.LOCATION && socket.meta.isAuthorized)
             {
-                await this.commonService.updateDeviceLiveStatus({
+                await this.updateDeviceLiveStatus({
                     imei: deviceData.imei,
                     status: 'CONNECTED',
                     updatedAt: new Date(),
@@ -567,8 +544,6 @@ export class GT06Service extends BaseDecoder {
                     lat: deviceData.location?.latitude,
                     lon: deviceData.location?.longitude
                 });
-
-                this.dataForwarder.forwardData(deviceData);
                 
             }
            
@@ -645,34 +620,6 @@ export class GT06Service extends BaseDecoder {
     } catch (error) {
       this.logger.error('Failed to encode command', (error as Error).stack);
       return null;
-    }
-  }
-
-  /**
-   * Send command to GT06 device
-   */
-  async sendCommand(socket: Socket, command: string): Promise<boolean> {
-
-    try {
-      const commandBuffer = this.encodeCommand(command);       
-      if (!commandBuffer) {
-        return false;
-      }
-
-      return new Promise((resolve) => {
-        socket.write(commandBuffer, (error) => {
-          if (error) {
-            this.logger.error('Failed to send command', error.message);
-            resolve(false);
-          } else {
-            this.logger.log(`✅ Command sent to GT06 device: ${command}`);
-            resolve(true);
-          }
-        });
-      });
-    } catch (error) {
-      this.logger.error('Error sending command', (error as Error).stack);
-      return false;
     }
   }
 }
