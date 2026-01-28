@@ -9,15 +9,24 @@ export enum PacketType {
   UNKNOWN = 'UNKNOWN',
 }
 
-export interface DecodedPacket {
+export interface DeviceData {
+  imei: string;
+  protocol: string;
   type: PacketType;
-  imei?: string;
-  data?: any;
-  raw: Buffer;
-  timestamp?: Date;
-  requiresAck: boolean;
+  timestamp: Date;
+  raw?: string;
+  location?: LocationData;
+  lbs?: LBSData;
+  battery?: BatteryInfo;
+  sensors?: Record<string, any>;
+  status?: Record<string, any>;
 }
 
+export interface BatteryInfo {
+  level: number;
+  voltage: number;
+  charging: boolean;
+}
 export interface LocationData {
   latitude: number;
   longitude: number;
@@ -26,44 +35,43 @@ export interface LocationData {
   course?: number;
   satellites?: number;
   hdop?: number;
-  timestamp: Date;
-  valid: boolean;
+  pdop?: number;
+  fixTime: Date;
+  fixed: boolean;
+  archive?: boolean;
+  valid?: boolean;
 }
 
-export interface DeviceData {
-  imei: string;
-  protocol: string;
-  packetType: PacketType;
-  location?: LocationData;
-  sensors?: Record<string, any>;
-  status?: Record<string, any>;
-  timestamp: Date;
-  raw?: string;
+export interface LBSData {
+  towers: CellTowerInfo[];
+  wifis: WifiInfo[];
+}
+
+export interface CellTowerInfo {
+  mcc: number;
+  mnc: number;
+  lac: number;
+  cellId: number;
+}
+
+export interface WifiInfo {
+  mac: string;
+  signalStrength: number;
 }
 
 export interface IProtocolDecoder {
   readonly protocolName: string;
-  
+
   /**
    * Decode incoming data buffer
    */
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null;
-  
-  /**
-   * Generate acknowledgment packet
-   */
-  generateAck(packet: DecodedPacket): Buffer | null;
-  
-  /**
-   * Transform decoded packet to standard device data format
-   */
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null;
-  
+  decode(buffer: Buffer, socket: Socket): Promise<DeviceData | null>;
+
   /**
    * Check if buffer contains a complete packet
    */
   hasCompletePacket(buffer: Buffer): boolean;
-  
+
   /**
    * Get the length of the next packet in buffer
    */

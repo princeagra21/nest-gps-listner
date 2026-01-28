@@ -340,9 +340,9 @@ export interface IProtocolDecoder {
   readonly protocolName: string;
   
   // Core decoder methods
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null;
-  generateAck(packet: DecodedPacket): Buffer | null;
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null;
+  decode(buffer: Buffer, socket: Socket): DeviceData | null;
+  generateAck(packet: DeviceData): Buffer | null;
+  transformToDeviceData(packet: DeviceData): DeviceData | null;
   
   // Buffer management
   hasCompletePacket(buffer: Buffer): boolean;
@@ -370,9 +370,9 @@ export abstract class BaseDecoder implements IProtocolDecoder {
   readonly requiresDeviceValidation: boolean = true;
   
   // Abstract methods (must implement)
-  abstract decode(buffer: Buffer, socket: Socket): DecodedPacket | null;
-  abstract generateAck(packet: DecodedPacket): Buffer | null;
-  abstract transformToDeviceData(packet: DecodedPacket): DeviceData | null;
+  abstract decode(buffer: Buffer, socket: Socket): DeviceData | null;
+  abstract generateAck(packet: DeviceData): Buffer | null;
+  abstract transformToDeviceData(packet: DeviceData): DeviceData | null;
   abstract hasCompletePacket(buffer: Buffer): boolean;
   abstract getPacketLength(buffer: Buffer): number;
   
@@ -397,15 +397,15 @@ export class GT06Service extends BaseDecoder {
   ) { super(); }
   
   // ===== DECODER METHODS =====
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null {
+  decode(buffer: Buffer, socket: Socket): DeviceData | null {
     // Parse GT06 binary protocol
   }
   
-  generateAck(packet: DecodedPacket): Buffer | null {
+  generateAck(packet: DeviceData): Buffer | null {
     // Generate protocol-specific acknowledgment
   }
   
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null {
+  transformToDeviceData(packet: DeviceData): DeviceData | null {
     // Transform to standard DeviceData format
   }
   
@@ -810,11 +810,11 @@ export class BearerAuthGuard implements CanActivate {
 │              PROTOCOL DECODER SERVICE                               │
 │            (GT06Service / TeltonikaService)                         │
 │  1. hasCompletePacket() - Check buffer completeness                 │
-│  2. decode() - Parse binary to DecodedPacket                        │
+│  2. decode() - Parse binary to DeviceData                        │
 │  3. generateAck() - Create acknowledgment packet                    │
 │  4. Send ACK back to device via socket.write()                      │
 └─────────────────────┬───────────────────────────────────────────────┘
-                      │ DecodedPacket
+                      │ DeviceData
                       ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │              VALIDATION & PROCESSING                                │
@@ -824,7 +824,7 @@ export class BearerAuthGuard implements CanActivate {
 │  3. If invalid → Reject, close connection                           │
 │  4. If valid → Continue processing                                  │
 └─────────────────────┬───────────────────────────────────────────────┘
-                      │ Validated DecodedPacket
+                      │ Validated DeviceData
                       ▼
 ┌─────────────────────────────────────────────────────────────────────┐
 │              DATA TRANSFORMATION                                    │
@@ -1315,13 +1315,13 @@ getDecoderByPort(port: number): IProtocolDecoder | null { }
 
 // ===== Private Methods =====
 private handleConnection(socket: SocketWithMeta, port: number): void { }
-private parseBuffer(buffer: Buffer): DecodedPacket | null { }
+private parseBuffer(buffer: Buffer): DeviceData | null { }
 private initializeDecoders(): void { }
 
 // ===== Boolean Predicates (is/has/can prefix) =====
 isConnected(): boolean { }
 hasCompletePacket(buffer: Buffer): boolean { }
-canProcess(packet: DecodedPacket): boolean { }
+canProcess(packet: DeviceData): boolean { }
 
 // ===== Getters (get prefix) =====
 getRedisClient(): Redis { }
@@ -1509,7 +1509,7 @@ import { ProtocolFactory } from '../protocols/protocol.factory';
 
 // 5. Types/interfaces (last)
 import { SocketWithMeta } from '@/types/socket-meta';
-import { DecodedPacket, PacketType } from './decoder.interface';
+import { DeviceData, PacketType } from './decoder.interface';
 ```
 
 ---
@@ -1832,9 +1832,9 @@ export interface IProtocolDecoder {
   readonly protocolName: string;
   readonly requiresDeviceValidation: boolean;
 
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null;
-  generateAck(packet: DecodedPacket): Buffer | null;
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null;
+  decode(buffer: Buffer, socket: Socket): DeviceData | null;
+  generateAck(packet: DeviceData): Buffer | null;
+  transformToDeviceData(packet: DeviceData): DeviceData | null;
   hasCompletePacket(buffer: Buffer): boolean;
   getPacketLength(buffer: Buffer): number;
 }
@@ -1853,7 +1853,7 @@ export class CustomDecoder extends BaseDecoder {
   readonly protocolName = 'CUSTOM';
   readonly requiresDeviceValidation = true;
 
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null {
+  decode(buffer: Buffer, socket: Socket): DeviceData | null {
     // 1. Check for complete packet
     if (!this.hasCompletePacket(buffer)) {
       return null;
@@ -1879,14 +1879,14 @@ export class CustomDecoder extends BaseDecoder {
     }
   }
 
-  generateAck(packet: DecodedPacket): Buffer | null {
+  generateAck(packet: DeviceData): Buffer | null {
     // Generate acknowledgment packet
     const ack = Buffer.alloc(size);
     // ... populate buffer
     return ack;
   }
 
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null {
+  transformToDeviceData(packet: DeviceData): DeviceData | null {
     // Transform protocol-specific packet to common DeviceData format
     return {
       imei: packet.imei,
@@ -1909,11 +1909,11 @@ export class CustomDecoder extends BaseDecoder {
   }
 
   // Private helper methods
-  private decodeLogin(buffer: Buffer, socket: Socket): DecodedPacket {
+  private decodeLogin(buffer: Buffer, socket: Socket): DeviceData {
     // Implementation
   }
 
-  private decodeLocation(buffer: Buffer, socket: Socket): DecodedPacket {
+  private decodeLocation(buffer: Buffer, socket: Socket): DeviceData {
     // Implementation
   }
 }
@@ -1931,7 +1931,7 @@ import { metrics } from '@utils/metrics';
 const logger = new Logger('ProcessCustom');
 
 export async function processCustomPacket(
-  packet: DecodedPacket,
+  packet: DeviceData,
   socket: Socket,
   decoder: IProtocolDecoder,
   deviceService: DeviceService,

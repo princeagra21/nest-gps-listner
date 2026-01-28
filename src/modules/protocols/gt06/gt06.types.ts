@@ -18,28 +18,3 @@ export enum GT06MessageType {
 
 export const GT06_START_BIT = 0x7878;
 export const GT06_START_BIT_LONG = 0x7979;
-
-export interface GT06LocationInfo {
-  gpsLength: number;
-  satelliteCount: number;
-  latitude: number;
-  longitude: number;
-  speed: number;
-  course: number;
-  timestamp: Date;
-  mcc: number;
-  mnc: number;
-  lac: number;
-  cellId: number;
-  acc: boolean;
-  gpsFixed: boolean;
-  gpsRealtime: boolean;
-}
-
-export interface GT06StatusInfo {
-  terminalInfo: number;
-  batteryLevel: number;
-  gsmSignal: number;
-  alarm: number;
-  language: number;
-}

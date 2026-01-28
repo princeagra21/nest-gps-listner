@@ -2,9 +2,7 @@ import { Socket } from 'net';
 import { Logger } from '@nestjs/common';
 import {
   IProtocolDecoder,
-  DecodedPacket,
   DeviceData,
-  PacketType
 } from './decoder.interface';
 import { CommonService } from '@/modules/common/common.service';
 import { SocketWithMeta } from '@/types/socket-meta';
@@ -36,17 +34,7 @@ export abstract class BaseDecoder implements IProtocolDecoder {
   /**
    * Decode incoming data buffer - must be implemented by child classes
    */
-  abstract decode(buffer: Buffer, socket: Socket): DecodedPacket | null;
-
-  /**
-   * Generate acknowledgment packet - must be implemented by child classes
-   */
-  abstract generateAck(packet: DecodedPacket): Buffer | null;
-
-  /**
-   * Transform decoded packet to standard device data format
-   */
-  abstract transformToDeviceData(packet: DecodedPacket): DeviceData | null;
+  abstract decode(buffer: Buffer, socket: Socket): Promise<DeviceData | null>;
 
   /**
    * Process parsed data - must be implemented by child classes
@@ -62,13 +50,6 @@ export abstract class BaseDecoder implements IProtocolDecoder {
    * Get the length of the next packet in buffer
    */
   abstract getPacketLength(buffer: Buffer): number;
-
-  /**
-   * Validate IMEI format
-   */
-  protected validateImei(imei: string): boolean {
-    return /^\d{15}$/.test(imei);
-  }
 
   /**
    * Convert hex string to IMEI
@@ -144,9 +125,9 @@ export abstract class BaseDecoder implements IProtocolDecoder {
   /**
    * Log successful decode
    */
-  protected logDecode(packet: DecodedPacket): void {
+  protected logDecoded(data: DeviceData): void {
     this.logger.debug(
-      `Protocol: ${this.protocolName}, Type: ${packet.type}, IMEI: ${packet.imei}`
+      `Protocol: ${this.protocolName}, Type: ${data.type}, IMEI: ${data.imei}`
     );
   }
 
@@ -156,6 +137,7 @@ export abstract class BaseDecoder implements IProtocolDecoder {
 
       // For new IMEIs, add to Redis set, just for debugging purpose
       if (!isValidIMEI) {
+        this.logger.log(`New IMEI detected: ${imei}, adding to known devices.`);
         this.commonService.addDeviceImei(imei);
         isValidIMEI = true;
       }
@@ -163,6 +145,7 @@ export abstract class BaseDecoder implements IProtocolDecoder {
       if (isValidIMEI) {
         socket.meta.imei = imei;
         socket.meta.isAuthorized = true;
+        this.logger.log(`Device with IMEI: ${imei} authorized successfully.`);
       } else {
         this.logger.warn(`Unknown IMEI, Closing connection...`);
         socket.destroy();

@@ -1,7 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Socket } from 'net';
 import { BaseDecoder } from '../base/base-decoder.abstract';
-import { DecodedPacket, PacketType, DeviceData, LocationData } from '../base/decoder.interface';
+import { DeviceData, PacketType, LocationData } from '../base/decoder.interface';
 import { TeltonikaCodec, TeltonikaAVLRecord, TeltonikaPacket } from './teltonika.types';
 import { SocketWithMeta } from '@/types/socket-meta';
 import { CommonService } from '@/modules/common/common.service';
@@ -78,16 +78,33 @@ export class TeltonikaService extends BaseDecoder {
   /**
    * Decode Teltonika protocol packet
    */
-  decode(buffer: Buffer, socket: SocketWithMeta): DecodedPacket | null {
+  async decode(buffer: Buffer, socket: SocketWithMeta): Promise<DeviceData | null> {
     try {
       // Check if this is an IMEI packet
       const firstTwoBytes = buffer.readUInt16BE(0);
       if (firstTwoBytes === TeltonikaService.IMEI_LENGTH) {
-        return this.decodeImeiPacket(buffer);
+        const data = this.decodeImeiPacket(buffer);
+        const authorized = await this.validateIMEI(
+          data.imei!,
+          socket,
+        );
+
+        if (!authorized) return null;
+
+        this.logDecoded(data);
+
+        this.sendAck(data, 0, socket);
+        return data;
       }
 
+      const imei = socket.meta?.imei;
+      if (!imei) return null;
+
       // Otherwise, decode as AVL data packet
-      return this.decodeAvlPacket(buffer, socket);
+      const data = this.decodeAvlPacket(buffer, socket);
+      if (!data) return null;
+      this.logDecoded(data);
+      return data;
     } catch (error) {
       this.logError('Failed to decode Teltonika packet', buffer, error as Error);
       return null;
@@ -97,28 +114,27 @@ export class TeltonikaService extends BaseDecoder {
   /**
    * Decode IMEI packet
    */
-  private decodeImeiPacket(buffer: Buffer): DecodedPacket {
+  private decodeImeiPacket(buffer: Buffer): DeviceData {
     const imeiLength = buffer.readUInt16BE(0);
     const imei = buffer.slice(2, 2 + imeiLength).toString('utf8');
 
     this.logger.debug(`Decoded Teltonika IMEI: ${imei}`);
 
-    return {
+    const data: DeviceData = {
+      protocol: this.protocolName,
       type: PacketType.LOGIN,
       imei,
-      raw: buffer,
-      requiresAck: true,
+      raw: buffer.toString('hex'),
       timestamp: new Date(),
-      data: {
-        imeiLength,
-      },
-    };
+    }
+
+    return data;
   }
 
   /**
    * Decode AVL data packet
    */
-  private decodeAvlPacket(buffer: Buffer, socket: SocketWithMeta): DecodedPacket | null {
+  private decodeAvlPacket(buffer: Buffer, socket: SocketWithMeta): DeviceData | null {
     let offset = 0;
 
     // Skip preamble (4 bytes)
@@ -176,22 +192,17 @@ export class TeltonikaService extends BaseDecoder {
       packetType = PacketType.HEARTBEAT;
     }
 
-    const decodedPacket: DecodedPacket = {
-      type: packetType,
-      imei: socket.meta?.imei, // IMEI should be set from previous LOGIN packet
-      raw: buffer,
-      requiresAck: true,
+    const data: DeviceData = {
+      protocol: this.protocolName,
+      type: PacketType.LOGIN,
+      imei: socket.meta!.imei!,
+      raw: buffer.toString('hex'),
       timestamp: records.length > 0 ? records[0].timestamp : new Date(),
-      data: {
-        codecId,
-        recordCount,
-        records,
-      } as TeltonikaPacket,
-    };
+    }
 
-    this.logDecode(decodedPacket);
+    this.sendAck(data, recordCount, socket);
 
-    return decodedPacket;
+    return data;
   }
 
   /**
@@ -334,82 +345,70 @@ export class TeltonikaService extends BaseDecoder {
     return { elements, newOffset: currentOffset };
   }
 
-  /**
-   * Generate acknowledgment packet for Teltonika
-   */
-  generateAck(packet: DecodedPacket): Buffer | null {
+  sendAck(data: DeviceData, recordCount: number, socket: SocketWithMeta): void {
     try {
       // For IMEI packet, send 0x01 (accept)
-      if (packet.type === PacketType.LOGIN) {
+      if (data.type === PacketType.LOGIN) {
         const ackBuffer = Buffer.from([0x01]);
+        socket.write(ackBuffer);
         this.logger.debug('Generated Teltonika IMEI ACK');
-        return ackBuffer;
-      }
-
-      // For AVL data packet, send number of records accepted
-      const teltonikaData = packet.data as TeltonikaPacket;
-      if (teltonikaData && teltonikaData.recordCount !== undefined) {
+      } else {
         const ackBuffer = Buffer.alloc(4);
-        ackBuffer.writeUInt32BE(teltonikaData.recordCount, 0);
-
-        this.logger.debug(`Generated Teltonika AVL ACK for ${teltonikaData.recordCount} records`);
-        return ackBuffer;
+        ackBuffer.writeUInt32BE(recordCount, 0);
+        socket.write(ackBuffer);
+        this.logger.debug(`Sent Teltonika ACK for ${recordCount} records`);
       }
-
-      return null;
     } catch (error) {
       this.logger.error('Failed to generate ACK', (error as Error).stack);
-      return null;
     }
   }
+
+  // TODO: Break, Start from here
 
   /**
    * Transform decoded packet to standard device data format
    */
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null {
-    if (!packet.imei) {
-      return null;
-    }
+  // transformToDeviceData(packet: DeviceData): DeviceData | null {
 
-    const deviceData: DeviceData = {
-      imei: packet.imei,
-      protocol: this.protocolName,
-      packetType: packet.type,
-      timestamp: packet.timestamp || new Date(),
-      raw: packet.raw.toString('hex'),
-    };
+  //   const deviceData: DeviceData = {
+  //     imei: packet.imei,
+  //     protocol: this.protocolName,
+  //     packetType: packet.type,
+  //     timestamp: packet.timestamp || new Date(),
+  //     raw: packet.raw.toString('hex'),
+  //   };
 
-    // Add location data if present
-    if (packet.type === PacketType.LOCATION) {
-      const teltonikaData = packet.data as TeltonikaPacket;
-      if (teltonikaData && teltonikaData.records && teltonikaData.records.length > 0) {
-        const record = teltonikaData.records[0]; // Use first record
+  //   // Add location data if present
+  //   if (packet.type === PacketType.LOCATION) {
+  //     const teltonikaData = packet.data as TeltonikaPacket;
+  //     if (teltonikaData && teltonikaData.records && teltonikaData.records.length > 0) {
+  //       const record = teltonikaData.records[0]; // Use first record
 
-        const isValid = this.isValidCoordinate(record.latitude, record.longitude);
+  //       const isValid = this.isValidCoordinate(record.latitude, record.longitude);
 
-        deviceData.location = {
-          latitude: record.latitude,
-          longitude: record.longitude,
-          altitude: record.altitude,
-          speed: record.speed,
-          course: record.angle,
-          satellites: record.satellites,
-          timestamp: record.timestamp,
-          valid: isValid,
-        } as LocationData;
+  //       deviceData.location = {
+  //         latitude: record.latitude,
+  //         longitude: record.longitude,
+  //         altitude: record.altitude,
+  //         speed: record.speed,
+  //         course: record.angle,
+  //         satellites: record.satellites,
+  //         timestamp: record.timestamp,
+  //         valid: isValid,
+  //       } as LocationData;
 
-        // Add IO elements as sensors
-        if (record.ioElements.size > 0) {
-          deviceData.sensors = {};
-          record.ioElements.forEach((value, key) => {
-            deviceData.sensors![`io_${key}`] = value;
-          });
-        }
-      }
-    }
+  //       // Add IO elements as sensors
+  //       if (record.ioElements.size > 0) {
+  //         deviceData.sensors = {};
+  //         record.ioElements.forEach((value, key) => {
+  //           deviceData.sensors![`io_${key}`] = value;
+  //         });
+  //       }
+  //     }
+  //   }
 
-    return deviceData;
-  }
+  //   return deviceData;
+  // }
 
   /**
    * Process Teltonika data - Main orchestration method

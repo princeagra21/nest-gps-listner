@@ -144,17 +144,6 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     return connectionId;
   }
 
-  // private async processData(parsedData: { packetsProcessed: number; packetTypes: string[]; deviceData: any[]; } | null, port: number, socket: SocketWithMeta) {
-  //   if (parsedData) {
-  //     const processFunc = this.protocolFactory.getProcessByPort(port);
-  //     if (processFunc) {
-  //       await processFunc(socket, parsedData, port);
-  //     } else {
-  //       this.logger.warn(`No process function found for port ${port}`);
-  //     }
-  //   }
-  // }
-
   /**
    * Handle incoming data from socket
    * @returns Parsed data information including packet types and device data
@@ -188,24 +177,19 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
 
     // Process all complete packets in buffer
     while (decoder.hasCompletePacket(socketBuffer.buffer)) {
-      const packetLength = decoder.getPacketLength(socketBuffer.buffer);
-      if (packetLength === 0) break;
+      const length = decoder.getPacketLength(socketBuffer.buffer);
 
-      const packetData = socketBuffer.buffer.slice(0, packetLength);
-      socketBuffer.buffer = socketBuffer.buffer.slice(packetLength);
+      if (length === 0) break;
+
+      const packet = socketBuffer.buffer.slice(0, length);
+      socketBuffer.buffer = socketBuffer.buffer.slice(length);
 
       try {
-        // Decode packet
-        const decodedPacket = decoder.decode(packetData, socket);
-        if (!decodedPacket) {
+        const data = await decoder.decode(packet, socket);
+
+        if (!data) {
           this.logger.log(`Unable to decode packet from ${socket.remoteAddress}`);
           continue;
-        }
-
-        // Store IMEI for future packets in both socketBuffer and socket.meta
-        if (decodedPacket.imei) {
-          socketBuffer.imei = decodedPacket.imei;
-          socket.meta.imei = decodedPacket.imei;
         }
 
         // Update last packet timestamp
@@ -213,21 +197,8 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
 
         // Update result stats
         result.packetsProcessed++;
-        result.packetTypes.push(decodedPacket.type);
-        // Transform to device data format
-        const deviceData = decoder.transformToDeviceData(decodedPacket);
-        if (deviceData) {
-          result.deviceData.push(deviceData);
-        }
-
-        // Send acknowledgment if required
-        if (decodedPacket.requiresAck) {
-          const ack = decoder.generateAck(decodedPacket);
-          if (ack) {
-            this.logger.log(`${socket.remoteAddress} >> ${ack.toString('hex')}`);
-            socket.write(ack);
-          }
-        }
+        result.packetTypes.push(data.type);
+        result.deviceData.push(data);
 
       } catch (error) {
         this.logger.error('Error processing packet', (error as Error).stack);
@@ -239,24 +210,19 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
       decoder.processData(socket, result, port);
     }
 
-    for (const deviceData of result.deviceData) {
+    for (const data of result.deviceData) {
       if (
-        deviceData.packetType === PacketType.LOCATION ||
-        deviceData.packetType === PacketType.ALARM ||
-        deviceData.packetType === PacketType.STATUS ||
-        deviceData.packetType === PacketType.HEARTBEAT) {
-        this.logger.debug(`Forwarding data for IMEI ${deviceData.imei}...`);
-        this.dataForwarder.forwardData(deviceData);
+        data.type === PacketType.LOCATION ||
+        data.type === PacketType.ALARM ||
+        data.type === PacketType.STATUS ||
+        data.type === PacketType.HEARTBEAT) {
+        this.logger.debug(`Forwarding data for IMEI ${data.imei}...`);
+        this.dataForwarder.forwardData(data);
       }
     }
 
     return result;
   }
-
-
-
-
-
 
   /**
    * Handle socket disconnection
