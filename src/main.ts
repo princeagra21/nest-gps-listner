@@ -23,10 +23,10 @@ async function bootstrap() {
   );
 
   // Get Winston logger from DI container
-  const winstonLogger = app.get(WINSTON_MODULE_NEST_PROVIDER);
+  const logger = app.get(WINSTON_MODULE_NEST_PROVIDER);
   
   // Replace NestJS logger with Winston logger
-  app.useLogger(winstonLogger);
+  app.useLogger(logger);
 
   // Global pipes
   app.useGlobalPipes(
@@ -57,12 +57,13 @@ async function bootstrap() {
   await app.listen(apiPort, '0.0.0.0');
   
   // Log startup information (will be silent if LOG_ENABLED=false)
-  winstonLogger.log(`🚀 API Server started on http://0.0.0.0:${apiPort}`);
-  winstonLogger.log(`📊 Health check: http://0.0.0.0:${apiPort}/api/health`);
-  winstonLogger.log(`📈 Metrics: http://0.0.0.0:${apiPort}/api/metrics`);
-  winstonLogger.log(`🔌 TCP Servers started on ports: ${gt06Port}, ${teltonikaPort}`);
-  winstonLogger.log(`🎯 Environment: ${nodeEnv}`);
-  winstonLogger.log(`📝 Logging: ${logEnabled ? 'ENABLED' : 'DISABLED'}`);
+  logger.log(`🚀 API Server started on http://0.0.0.0:${apiPort}`);
+  logger.log(`📊 Health check: http://0.0.0.0:${apiPort}/api/health`);
+  logger.log(`📈 Metrics: http://0.0.0.0:${apiPort}/api/metrics`);
+  logger.log(`🔌 TCP Servers started on ports: ${gt06Port}, ${teltonikaPort}`);
+  logger.log(`🎯 Environment: ${nodeEnv}`);
+  logger.log(`📝 Logging: ${logEnabled ? 'ENABLED' : 'DISABLED'}`);
+  logger.log(`⚙️  Application bootstrap complete`);
 }
 
 bootstrap().catch((error) => {

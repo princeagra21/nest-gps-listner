@@ -27,7 +27,7 @@ export default registerAs('app', () => ({
   },
   
   // Data Forwarding
-  dataForward: {
+  forward: {
     url: process.env.DATA_FORWARD_URL,
   },
   

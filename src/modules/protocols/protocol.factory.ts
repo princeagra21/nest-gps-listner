@@ -1,19 +1,17 @@
-import { Injectable, Inject } from '@nestjs/common';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
+import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { IProtocolDecoder } from './base/decoder.interface';
 import { GT06Service } from './gt06/gt06.service';
 import { TeltonikaService } from './teltonika/teltonika.service';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { SocketWithMeta } from '@/types/socket-meta';
 
 @Injectable()
 export class ProtocolFactory {
+  private readonly logger = new Logger(ProtocolFactory.name);
   private decoderMap: Map<number, IProtocolDecoder> = new Map();
+  private protocolNameMap: Map<string, number> = new Map();
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    private readonly logger: ExtendedLoggerService,
     private configService: ConfigService,
     private gt06Service: GT06Service,
     private teltonikaService: TeltonikaService,
@@ -25,17 +23,19 @@ export class ProtocolFactory {
    * Initialize decoder mappings based on port configuration
    */
   private initializeDecoders() {
-    const gt06Port = this.configService.get<number>('app.ports.gt06');
-    const teltonikaPort = this.configService.get<number>('app.ports.teltonika');
+    const protocols = [
+      { name: 'GT06', service: this.gt06Service, configKey: 'app.ports.gt06' },
+      { name: 'TELTONIKA', service: this.teltonikaService, configKey: 'app.ports.teltonika' },
+    ];
 
-    if (gt06Port) {
-      this.decoderMap.set(gt06Port, this.gt06Service);
-      this.logger.log(`Registered GT06 service for port ${gt06Port}`);
-    }
-
-    if (teltonikaPort) {
-      this.decoderMap.set(teltonikaPort, this.teltonikaService);
-      this.logger.log(`Registered Teltonika service for port ${teltonikaPort}`);
+    for (const protocol of protocols) {
+      const port = this.configService.get<number>(protocol.configKey);
+      
+      if (port) {
+        this.decoderMap.set(port, protocol.service);
+        this.protocolNameMap.set(protocol.name, port);
+        this.logger.log(`✅ Registered ${protocol.name} on port ${port}`);
+      }
     }
   }
 
@@ -51,32 +51,6 @@ export class ProtocolFactory {
     }
 
     return decoder;
-  }
-
-  /**
-   * Get process function by port number
-   * Routes to the appropriate protocol service's processData method based on the configured port
-   * @param port - Port number to get the process function for
-   * @returns Process function that handles parsed data for the protocol, or null if not found
-   */
-  getProcessByPort(port: number): ((socket: SocketWithMeta, parsedData: any, port: number) => Promise<void>) | null {
-    const gt06Port = this.configService.get<number>('app.ports.gt06');
-    const teltonikaPort = this.configService.get<number>('app.ports.teltonika');
-
-    if (port === gt06Port) {
-      return async (socket: SocketWithMeta, parsedData: any, port: number) => {
-        await this.gt06Service.processData(socket, parsedData, port);
-      };
-    }
-
-    if (port === teltonikaPort) {
-      return async (socket: SocketWithMeta, parsedData: any, port: number) => {
-        await this.teltonikaService.processData(socket, parsedData, port);
-      };
-    }
-
-    this.logger.warn(`No process function registered for port ${port}`);
-    return null;
   }
 
   /**

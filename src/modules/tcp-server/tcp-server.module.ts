@@ -1,14 +1,15 @@
 import { Module } from '@nestjs/common';
 import { TcpServerService } from './tcp-server.service';
 import { ProtocolsModule } from '../protocols/protocols.module';
-import { ConnectionManagerModule } from '../connection-manager/connection-manager.module';
+import { CacheModule } from '../cache/cache.module';
+import { ForwarderModule } from '../forwarder/forwarder.module';
 
 
 @Module({
   imports: [
     ProtocolsModule,
-    ConnectionManagerModule
-    
+    CacheModule,
+    ForwarderModule,
   ],
   providers: [TcpServerService],
   exports: [TcpServerService],

@@ -1,13 +1,11 @@
-import { Injectable, Inject } from '@nestjs/common';
+import { Injectable, Logger } from '@nestjs/common';
 import { Socket } from 'net';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
 import { BaseDecoder } from '../base/base-decoder.abstract';
-import { DecodedPacket, PacketType, DeviceData, LocationData } from '../base/decoder.interface';
-import { GT06MessageType, GT06_START_BIT, GT06_START_BIT_LONG, GT06LocationInfo, GT06StatusInfo } from './gt06.types';
+import { PacketType, DeviceData, LocationData, LBSData, BatteryInfo } from '../base/decoder.interface';
+import { GT06MessageType, GT06_START_BIT, GT06_START_BIT_LONG } from './gt06.types';
 import { SocketWithMeta } from '@/types/socket-meta';
 import { CommonService } from '@/modules/common/common.service';
-import { DataForwarderService } from '@/modules/data-forwarder/data-forwarder.service';
+import { CommandsService } from '@/modules/commands/commands.service';
 
 @Injectable()
 export class GT06Service extends BaseDecoder {
@@ -19,13 +17,11 @@ export class GT06Service extends BaseDecoder {
   private static readonly SERIAL_NUMBER_LENGTH = 2;
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    logger: ExtendedLoggerService,
-    private readonly dataForwarder: DataForwarderService,
-    private readonly commonService: CommonService,
-    
+    commonService: CommonService,
+    commandService: CommandsService,
   ) {
-    super(logger);
+    const logger = new Logger(GT06Service.name);
+    super(logger, commonService, commandService);
   }
 
   /**
@@ -71,80 +67,84 @@ export class GT06Service extends BaseDecoder {
   /**
    * Decode GT06 protocol packet
    */
-  decode(buffer: Buffer, socket: Socket): DecodedPacket | null {
+  async decode(buffer: Buffer, socket: SocketWithMeta): Promise<DeviceData | null> {
     try {
+      // ─── Header ──────────────────────────────────────────────
       const startBit = buffer.readUInt16BE(0);
       const isLongPacket = startBit === GT06_START_BIT_LONG;
-      
-      let offset = 2; // Skip start bit
-      let protocolNumber: number;
-      let serialNumber: number;
-      let payloadLength: number;
 
-      if (isLongPacket) {
-        payloadLength = buffer.readUInt16BE(offset);
-        offset += 2;
-      } else {
-        payloadLength = buffer[offset];
-        offset += 1;
+      let offset = 2; // skip start bit
+
+      const payloadLength = isLongPacket
+        ? buffer.readUInt16BE(offset++)
+        : buffer[offset++];
+
+      if (isLongPacket) offset++;
+
+      const type = buffer[offset++];
+
+      // ─── Login packet ─────────────────────────────────────────
+      if (type === GT06MessageType.LOGIN) {
+        const data = this.decodeLogin(buffer, offset);
+        const authorized = await this.validateIMEI(
+          data.imei!,
+          socket,
+        );
+
+        if (!authorized) return null;
       }
 
-      // Extract protocol number (message type)
-      protocolNumber = buffer[offset];
-      offset += 1;
+      const imei = socket.meta?.imei;
+      if (!imei) return null;
 
-      // Get IMEI from socket.meta if not a login packet
-      const socketWithMeta = socket as SocketWithMeta;
-      const imeiFromMeta = socketWithMeta.meta?.imei;
+      // ─── Decode by type ───────────────────────────────────────
+      let data: DeviceData = {
+        protocol: this.protocolName,
+        type: PacketType.UNKNOWN,
+        imei,
+        raw: buffer.toString('hex'),
+        timestamp: new Date(),
+      };
 
-      // Decode based on message type
-      let decodedPacket: DecodedPacket;
-
-      switch (protocolNumber) {
-        case GT06MessageType.LOGIN:
-          decodedPacket = this.decodeLogin(buffer, offset);
-          break;
-
+      switch (type) {
         case GT06MessageType.HEARTBEAT:
-          decodedPacket = this.decodeHeartbeat(buffer, offset, imeiFromMeta);
+          data.type = PacketType.HEARTBEAT;
+          this.decodeHeartbeat(buffer, offset, data);
           break;
 
         case GT06MessageType.LOCATION:
+        case GT06MessageType.LOCATION_2:
         case GT06MessageType.GPS_LBS_1:
         case GT06MessageType.GPS_LBS_2:
-        case GT06MessageType.LOCATION_2:
-          decodedPacket = this.decodeLocation(buffer, offset, protocolNumber, imeiFromMeta);
+          data.type = PacketType.LOCATION;
+          this.decodeLocation(buffer, offset, type, data);
           break;
 
         case GT06MessageType.ALARM:
         case GT06MessageType.GPS_LBS_STATUS_1:
         case GT06MessageType.GPS_LBS_STATUS_2:
-          decodedPacket = this.decodeAlarm(buffer, offset, imeiFromMeta);
+          data.type = PacketType.ALARM;
+          this.decodeAlarm(buffer, offset, data);
           break;
 
         case GT06MessageType.STATUS:
-          decodedPacket = this.decodeStatus(buffer, offset, imeiFromMeta);
+          data.type = PacketType.STATUS;
+          this.decodeStatus(buffer, offset, data);
           break;
 
         default:
-          this.logger.warn(`Unknown GT06 protocol number: 0x${protocolNumber.toString(16)}`);
-          decodedPacket = {
-            type: PacketType.UNKNOWN,
-            raw: buffer,
-            requiresAck: true,
-            timestamp: new Date(),
-            imei: imeiFromMeta,
-          };
+          this.logger.warn(
+            `Unknown GT06 protocol number: 0x${type.toString(16)}`,
+          );
       }
 
-      // Extract serial number for ACK
-      const serialOffset = buffer.length - 6;
-      serialNumber = buffer.readUInt16BE(serialOffset);
-      decodedPacket.data = { ...decodedPacket.data, serialNumber };
+      this.logDecoded(data);
 
-      this.logDecode(decodedPacket);
+      // ─── Serial number (ACK) ──────────────────────────────────
+      const serialNumber = buffer.readUInt16BE(buffer.length - 6);
+      this.sendAck(type, serialNumber, socket);
 
-      return decodedPacket;
+      return data;
     } catch (error) {
       this.logError('Failed to decode GT06 packet', buffer, error as Error);
       return null;
@@ -154,49 +154,29 @@ export class GT06Service extends BaseDecoder {
   /**
    * Decode LOGIN packet
    */
-  private decodeLogin(buffer: Buffer, offset: number): DecodedPacket {
+  private decodeLogin(buffer: Buffer, offset: number): DeviceData {
     const imeiBytes = buffer.slice(offset, offset + 8);
     const imei = imeiBytes.toString('hex');
-    
+
     // Convert hex IMEI to decimal IMEI (15 digits)
     const imeiDecimal = this.hexToImei(imei);
 
-    return {
+    const data: DeviceData = {
+      protocol: this.protocolName,
       type: PacketType.LOGIN,
       imei: imeiDecimal,
-      raw: buffer,
-      requiresAck: true,
+      raw: buffer.toString('hex'),
       timestamp: new Date(),
-      data: {
-        imeiHex: imei,
-      },
     };
+
+    return data;
   }
 
   /**
    * Decode HEARTBEAT packet
    */
-  private decodeHeartbeat(buffer: Buffer, offset: number, imei?: string): DecodedPacket {
-    const terminalInfo = buffer[offset];
-    const batteryLevel = buffer[offset + 1];
-    const gsmSignal = buffer[offset + 2];
-    const alarm = buffer[offset + 3];
-    const language = buffer[offset + 4];
-
-    return {
-      type: PacketType.HEARTBEAT,
-      imei,
-      raw: buffer,
-      requiresAck: true,
-      timestamp: new Date(),
-      data: {
-        terminalInfo,
-        batteryLevel,
-        gsmSignal,
-        alarm,
-        language,
-      } as GT06StatusInfo,
-    };
+  private decodeHeartbeat(buffer: Buffer, offset: number, data: DeviceData): void {
+    this.decodeStatus(buffer, offset, data);
   }
 
   /**
@@ -204,7 +184,7 @@ export class GT06Service extends BaseDecoder {
    * Production-standard implementation matching Traccar specification
    * Reference: GT06 Protocol v1.8 & Traccar GT06ProtocolDecoder
    */
-  private decodeLocation(buffer: Buffer, offset: number, protocolNumber: number, imei?: string): DecodedPacket {
+  private decodeLocation(buffer: Buffer, offset: number, protocolNumber: number, data: DeviceData): void {
     let currentOffset = offset;
 
     // Parse date and time (6 bytes: YY MM DD HH MM SS)
@@ -220,7 +200,7 @@ export class GT06Service extends BaseDecoder {
 
     // GPS info byte: upper 4 bits = GPS length, lower 4 bits = satellite count
     const gpsInfo = buffer[currentOffset];
-    const gpsLength = (gpsInfo >> 4) & 0x0f;
+    const gpsLength = (gpsInfo >> 4) & 0x0f; // not used currently
     const satelliteCount = gpsInfo & 0x0f;
     currentOffset += 1;
 
@@ -247,8 +227,8 @@ export class GT06Service extends BaseDecoder {
     // Bit 9-0: Course (0-360 degrees)
     const courseStatus = buffer.readUInt16BE(currentOffset);
     const course = courseStatus & 0x03ff; // Lower 10 bits (0-1023)
-    const gpsRealtime = (courseStatus & 0x2000) !== 0; // Bit 13
-    const gpsFixed = (courseStatus & 0x1000) !== 0;    // Bit 12 (GPS Positioned)
+    const archive = (courseStatus & 0x2000) == 0; // Bit 13
+    const fixed = (courseStatus & 0x1000) !== 0;    // Bit 12 (GPS Positioned)
     const lonWest = (courseStatus & 0x0800) !== 0;     // Bit 11 (1=West)
     const latNorth = (courseStatus & 0x0400) !== 0;    // Bit 10 (1=North)
     currentOffset += 2;
@@ -263,30 +243,54 @@ export class GT06Service extends BaseDecoder {
       longitude = -longitude;
     }
 
+    // Location is valid if GPS is fixed and coordinates are reasonable
+    const isValid = this.isValidCoordinate(latitude, longitude) && fixed;
+
+    const locationData: LocationData = {
+      latitude,
+      longitude,
+      speed,
+      course,
+      fixTime: timestamp,
+      fixed,
+      archive,
+      satellites: satelliteCount,
+      valid: isValid,
+    };
+
+    data.location = locationData;
+
     // MCC, MNC, LAC, Cell ID (LBS data - 8 bytes total)
     let mcc = 0, mnc = 0, lac = 0, cellId = 0;
-    
+
     // Calculate how many bytes remain before serial+crc+stop (6 bytes)
     const remainingBytes = buffer.length - currentOffset - 6;
-    
+
+    const lbsData: LBSData = {
+      towers: [],
+      wifis: [],
+    };
+
     if (remainingBytes >= 8) {
       // MCC (2 bytes) - Mobile Country Code
       mcc = buffer.readUInt16BE(currentOffset);
       currentOffset += 2;
-      
+
       // MNC (1 byte) - Mobile Network Code
       mnc = buffer[currentOffset];
       currentOffset += 1;
-      
+
       // LAC (2 bytes) - Location Area Code
       lac = buffer.readUInt16BE(currentOffset);
       currentOffset += 2;
-      
+
       // Cell ID (3 bytes) - stored as 4 bytes but only 3 are used
       // Read 4 bytes and shift right by 8 bits to get 3-byte value
       const cellIdRaw = buffer.readUInt32BE(currentOffset - 1);
       cellId = cellIdRaw & 0x00ffffff;
       currentOffset += 3;
+
+      lbsData.towers.push({ mcc, mnc, lac, cellId });
     }
 
     // ACC status (1 byte) - optional, present in extended location packets
@@ -298,107 +302,53 @@ export class GT06Service extends BaseDecoder {
       currentOffset += 1;
     }
 
-    const locationInfo: GT06LocationInfo = {
-      gpsLength,
-      satelliteCount,
-      latitude,
-      longitude,
-      speed,
-      course,
-      timestamp,
-      mcc,
-      mnc,
-      lac,
-      cellId,
-      acc,
-      gpsFixed,
-      gpsRealtime,
-    };
-
-    // Location is valid if GPS is fixed and coordinates are reasonable
-    const isValid = this.isValidCoordinate(latitude, longitude) && gpsFixed;
-
-    return {
-      type: PacketType.LOCATION,
-      imei,
-      raw: buffer,
-      requiresAck: true,
-      timestamp,
-      data: {
-        location: locationInfo,
-        valid: isValid,
-      },
-    };
+    if (lbsData.towers.length > 0 || lbsData.wifis.length > 0) {
+      data.lbs = lbsData;
+    }
   }
 
   /**
    * Decode ALARM packet
    */
-  private decodeAlarm(buffer: Buffer, offset: number, imei?: string): DecodedPacket {
+  private decodeAlarm(buffer: Buffer, offset: number, data: DeviceData): void {
     // Alarm packets typically contain location data + alarm flags
-    const locationPacket = this.decodeLocation(buffer, offset, GT06MessageType.ALARM, imei);
-    
-    return {
-      ...locationPacket,
-      type: PacketType.ALARM,
-    };
+    this.decodeLocation(buffer, offset, GT06MessageType.ALARM, data);
   }
 
   /**
    * Decode STATUS packet
    */
-  private decodeStatus(buffer: Buffer, offset: number, imei?: string): DecodedPacket {
+  private decodeStatus(buffer: Buffer, offset: number, data: DeviceData): void {
     const terminalInfo = buffer[offset];
     const batteryLevel = buffer[offset + 1];
     const gsmSignal = buffer[offset + 2];
     const alarm = buffer[offset + 3];
     const language = buffer[offset + 4];
 
-    const statusInfo: GT06StatusInfo = {
+    const status = {
       terminalInfo,
-      batteryLevel,
-      gsmSignal,
       alarm,
       language,
     };
 
-    return {
-      type: PacketType.STATUS,
-      imei,
-      raw: buffer,
-      requiresAck: true,
-      timestamp: new Date(),
-      data: statusInfo,
+    const sensors = {
+      gsmSignal,
     };
+
+    const batteryInfo: BatteryInfo = {
+      level: batteryLevel,
+      voltage: 0,
+      charging: false,
+    };
+
+    data.status = status;
+    data.sensors = sensors;
+    data.battery = batteryInfo;
   }
 
-  /**
-   * Generate acknowledgment packet for GT06
-   */
-  generateAck(packet: DecodedPacket): Buffer | null {
+  sendAck(protocolNumber: number, serialNumber: number, socket: SocketWithMeta): void {
     try {
-      const serialNumber = packet.data?.serialNumber || 0;
-      
       // Build ACK packet: 0x7878 + length + protocol + serial + crc + 0x0D0A
-      let protocolNumber = 0x01; // Default LOGIN ACK
-
-      switch (packet.type) {
-        case PacketType.LOGIN:
-          protocolNumber = 0x01;
-          break;
-        case PacketType.HEARTBEAT:
-          protocolNumber = 0x13;
-          break;
-        case PacketType.LOCATION:
-          protocolNumber = 0x12;
-          break;
-        case PacketType.ALARM:
-          protocolNumber = 0x16;
-          break;
-        default:
-          protocolNumber = 0x01;
-      }
-
       const ackBuffer = Buffer.alloc(10);
       let offset = 0;
 
@@ -427,82 +377,14 @@ export class GT06Service extends BaseDecoder {
       ackBuffer[offset] = 0x0d;
       ackBuffer[offset + 1] = 0x0a;
 
-      this.logger.debug(`Generated ACK for packet type ${packet.type}`, {
-        serial: serialNumber,
-        ack: ackBuffer.toString('hex'),
-      });
+      this.logger.debug(`Generated ACK for packet type ${protocolNumber}, Sr. ${serialNumber}, ACK: ${ackBuffer.toString('hex')}`);
 
-      return ackBuffer;
+      socket.write(ackBuffer);
+
+      this.logger.log(`${socket.remoteAddress} >> ${ackBuffer.toString('hex')}`);
     } catch (error) {
-      this.logger.error('Failed to generate ACK', (error as Error).stack);
-      return null;
+      this.logger.error('Failed to send ACK', (error as Error).stack);
     }
-  }
-
-  /**
-   * Transform decoded packet to standard device data format
-   * Production-standard implementation with comprehensive sensor data
-   */
-  transformToDeviceData(packet: DecodedPacket): DeviceData | null {
-    if (!packet.imei && packet.type !== PacketType.LOCATION && packet.type !== PacketType.ALARM) {
-      return null;
-    }
-
-    const deviceData: DeviceData = {
-      imei: packet.imei ||  'unknown',
-      protocol: this.protocolName,
-      packetType: packet.type,
-      timestamp: packet.timestamp || new Date(),
-      raw: packet.raw.toString('hex'),
-    };
-
-    // Add location data if present
-    if (packet.type === PacketType.LOCATION || packet.type === PacketType.ALARM) {
-      const locationInfo = packet.data?.location as GT06LocationInfo;
-      if (locationInfo) {
-        // Standard location data
-        deviceData.location = {
-          latitude: locationInfo.latitude,
-          longitude: locationInfo.longitude,
-          altitude: 0,
-          speed: locationInfo.speed,
-          course: locationInfo.course,
-          satellites: locationInfo.satelliteCount,
-          timestamp: locationInfo.timestamp,
-          valid: packet.data?.valid || false,
-        } as LocationData;
-
-        // Comprehensive sensor data including all GT06-specific fields
-        deviceData.sensors = {
-          // GPS data
-          gpsFixed: locationInfo.gpsFixed,
-          gpsRealtime: locationInfo.gpsRealtime,
-          satelliteCount: locationInfo.satelliteCount,
-          gpsLength: locationInfo.gpsLength,
-          speed: locationInfo.speed,
-          course: locationInfo.course,
-          
-          // LBS (Location Based Service) data
-          mcc: locationInfo.mcc,
-          mnc: locationInfo.mnc,
-          lac: locationInfo.lac,
-          cellId: locationInfo.cellId,
-          
-          // Vehicle status
-          acc: locationInfo.acc,
-          
-          // Serial number from packet
-          serialNumber: packet.data?.serialNumber,
-        };
-      }
-    }
-
-    // Add status data if present
-    if (packet.type === PacketType.HEARTBEAT || packet.type === PacketType.STATUS) {
-      deviceData.status = packet.data as GT06StatusInfo;
-    }
-
-    return deviceData;
   }
 
   /**
@@ -514,71 +396,50 @@ export class GT06Service extends BaseDecoder {
     parsedData: { packetsProcessed: number; packetTypes: string[]; deviceData: any[] },
     port: number,
   ): Promise<void> {
-
-    console.log('Inside GT06Service processData method');
     try {
-      
+
       // Process each device data packet
       for (const deviceData of parsedData.deviceData) {
         if (deviceData) {
 
-            if(deviceData.packetType === PacketType.LOGIN){                
-               const isimeivalid = await this.commonService.validateImei(deviceData.imei);              
-                if(!isimeivalid){                    
-                    socket.destroy();
-                    return;
-                }
-                socket.meta.imei = deviceData.imei;
-                socket.meta.lastPacketAt = new Date();
-                socket.meta.isAuthorized = true;
-                await this.commonService.updateDeviceLiveStatus({
-                  imei: deviceData.imei,
-                  status: 'CONNECTED',
-                  updatedAt: new Date(),
-                });
-                let commands =  await this.commonService.getDeviceCommands(deviceData.imei);
-                console.log('Pending Commands:',commands);
-                for(const cmd of commands)
-                {
-                    await this.sendCommand(socket,cmd.command);
-                    await this.commonService.removeDeviceCommand(deviceData.imei,cmd.id);
-                }
-            }
-            if(deviceData.packetType === PacketType.HEARTBEAT && socket.meta.isAuthorized)
-            {
-                await this.commonService.updateDeviceLiveStatus({
-                  imei: socket.meta.imei!,
-                  status: 'CONNECTED',
-                  updatedAt: new Date(),
-                });
-            }
+          if (deviceData.packetType === PacketType.LOGIN) {
+            await this.updateDeviceLiveStatus({
+              imei: deviceData.imei,
+              status: 'CONNECTED',
+              updatedAt: new Date(),
+            });
+            await this.sendPendingCommands(deviceData, socket, this.encodeCommand.bind(this));
+          }
+          if (deviceData.packetType === PacketType.HEARTBEAT && socket.meta.isAuthorized) {
+            await this.updateDeviceLiveStatus({
+              imei: socket.meta.imei!,
+              status: 'CONNECTED',
+              updatedAt: new Date(),
+            });
+          }
 
-            console.log('GT06 Device Data:', deviceData);
-            if(deviceData.packetType === PacketType.LOCATION && socket.meta.isAuthorized)
-            {
-                await this.commonService.updateDeviceLiveStatus({
-                    imei: deviceData.imei,
-                    status: 'CONNECTED',
-                    updatedAt: new Date(),
-                    acc: deviceData.sensors?.acc,
-                    course: deviceData.location?.course,
-                    satellites: deviceData.location?.satellites,
-                    speed: deviceData.location?.speed,
-                    lat: deviceData.location?.latitude,
-                    lon: deviceData.location?.longitude
-                });
+          if (deviceData.packetType === PacketType.LOCATION && socket.meta.isAuthorized) {
+            await this.updateDeviceLiveStatus({
+              imei: deviceData.imei,
+              status: 'CONNECTED',
+              updatedAt: new Date(),
+              acc: deviceData.sensors?.acc,
+              course: deviceData.location?.course,
+              satellites: deviceData.location?.satellites,
+              speed: deviceData.location?.speed,
+              lat: deviceData.location?.latitude,
+              lon: deviceData.location?.longitude
+            });
 
-                this.dataForwarder.forwardData(deviceData);
-                
-            }
-           
-                
-           
+          }
+
+
+
           // Log successful processing
-        //   this.logger.log(`📍 GT06 data processed for device ${deviceData.imei}`, {
-        //     type: deviceData.packetType,
-        //     hasLocation: !!deviceData.location,
-        //   });
+          //   this.logger.log(`📍 GT06 data processed for device ${deviceData.imei}`, {
+          //     type: deviceData.packetType,
+          //     hasLocation: !!deviceData.location,
+          //   });
 
           // Here you can add additional processing like:
           // - Forwarding to external API
@@ -600,7 +461,7 @@ export class GT06Service extends BaseDecoder {
       // GT06 command format: 0x7878 + length + 0x80 + command + serial + crc + 0x0D0A
       const commandBytes = Buffer.from(command, 'utf8');
       const packetLength = commandBytes.length + 7; // protocol(1) + content length(2) + content + serial(2) + crc(2)
-      
+
       const buffer = Buffer.alloc(packetLength + 5); // +5 for start(2), length(1), stop(2)
       let offset = 0;
 
@@ -645,34 +506,6 @@ export class GT06Service extends BaseDecoder {
     } catch (error) {
       this.logger.error('Failed to encode command', (error as Error).stack);
       return null;
-    }
-  }
-
-  /**
-   * Send command to GT06 device
-   */
-  async sendCommand(socket: Socket, command: string): Promise<boolean> {
-
-    try {
-      const commandBuffer = this.encodeCommand(command);       
-      if (!commandBuffer) {
-        return false;
-      }
-
-      return new Promise((resolve) => {
-        socket.write(commandBuffer, (error) => {
-          if (error) {
-            this.logger.error('Failed to send command', error.message);
-            resolve(false);
-          } else {
-            this.logger.log(`✅ Command sent to GT06 device: ${command}`);
-            resolve(true);
-          }
-        });
-      });
-    } catch (error) {
-      this.logger.error('Error sending command', (error as Error).stack);
-      return false;
     }
   }
 }

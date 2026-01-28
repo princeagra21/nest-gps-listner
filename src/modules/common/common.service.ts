@@ -1,24 +1,21 @@
 import { Injectable, Logger } from '@nestjs/common';
-import { PrismaService } from '../sqlconnection/prisma.service';
-import { ConnectionManagerService } from '../connection-manager/connection-manager.service';
+import { PrismaService } from '../prisma/prisma.service';
+import { CacheService } from '../cache/cache.service';
 import { ConfigService } from '@nestjs/config/dist/config.service';
 import { DeviceStatusPayload } from '@/types/devicestatus';
 
 @Injectable()
 export class CommonService {
   private readonly logger = new Logger(CommonService.name);
-
   private readonly DEVICE_IMEI_SET_KEY: string;
   private readonly DEVICE_STATUS_HASH_KEY: string;
-  private readonly COMMAND_QUEUE_KEY_PREFIX: string;
 
   constructor(private readonly prisma: PrismaService,
-    private readonly connectionManager: ConnectionManagerService,
+    private readonly connectionManager: CacheService,
     private readonly configService: ConfigService,
   ) {
     this.DEVICE_IMEI_SET_KEY = this.configService.get('app.rediskeys.deviceImeiSet') as string;
     this.DEVICE_STATUS_HASH_KEY = this.configService.get('app.rediskeys.deviceStatusHash') as string;
-    this.COMMAND_QUEUE_KEY_PREFIX = this.configService.get('app.rediskeys.commandQueuePrefix') as string;
   }
 
 
@@ -28,12 +25,24 @@ export class CommonService {
   }
 
 
-
   /**
    * Utility: Delay helper
    */
   async delay(ms: number): Promise<void> {
     return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  async addDeviceImei(imei: string): Promise<void> {
+    try {
+      await this.redisClient.sadd(this.DEVICE_IMEI_SET_KEY, imei);
+      this.logger.log(`IMEI ${imei} added to Redis`);
+    } catch (error) {
+      this.logger.error(
+        `Failed to add IMEI ${imei} to Redis`,
+        error instanceof Error ? error.stack : String(error),
+      );
+      throw error;
+    }
   }
 
   async validateImei(imei: string): Promise<boolean> {
@@ -49,8 +58,8 @@ export class CommonService {
       );
 
       // Parse existing or start with new object
-      const merged = existingJson 
-        ? JSON.parse(existingJson) 
+      const merged = existingJson
+        ? JSON.parse(existingJson)
         : { imei: payload.imei };
 
       // Direct property assignment for better performance
@@ -76,38 +85,5 @@ export class CommonService {
       );
       throw error;
     }
-  }
-
-  async getDeviceCommands(imei: string): Promise<Array<{id:number,command: string}>> {
-    const key = `${this.COMMAND_QUEUE_KEY_PREFIX}${imei}`;
-    const commands = await this.redisClient.lrange(key, 0, -1);   
-    return commands.map((cmd) => {
-      const parsed = JSON.parse(cmd);
-      return { id: parseInt(parsed.id), command: parsed.command };
-    });
-  }
-
-  async removeDeviceCommand(imei: string, commandId: number): Promise<void> {
-    const key = `${this.COMMAND_QUEUE_KEY_PREFIX}${imei}`;
-    
-    // Get all commands to find the one with matching ID
-    const commands = await this.redisClient.lrange(key, 0, -1);
-    const commandToRemove = commands.find(cmd => {
-      const parsed = JSON.parse(cmd);
-      return parseInt(parsed.id) === commandId;
-    });
-    
-    // Remove the full JSON string from Redis
-    if (commandToRemove) {
-      await this.redisClient.lrem(key, 1, commandToRemove);
-    }
-    
-    // Delete from database
-    await this.prisma.commandQueue.delete({
-      where: {
-        id: commandId,
-      },
-    });
-   
   }
 }

@@ -1,17 +1,11 @@
-import { Injectable, OnModuleInit, OnModuleDestroy, Inject } from '@nestjs/common';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
-import { ConfigService } from '@nestjs/config';
+import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import * as net from 'net';
-import * as https from 'https';
-import * as http from 'http';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
 import { ProtocolFactory } from '../protocols/protocol.factory';
-import { ConnectionManagerService } from '../connection-manager/connection-manager.service';
-import { DataForwarderService } from '../data-forwarder/data-forwarder.service';
-import { PacketType } from '../protocols/base/decoder.interface';
+import { ForwarderService } from '../forwarder/forwarder.service';
 import { SocketWithMeta } from '../../types/socket-meta';
-import { string } from 'joi';
 import { CommonService } from '../common/common.service';
+import { ConfigService } from '@nestjs/config';
+import { DeviceData, PacketType } from '../protocols/base/decoder.interface';
 
 interface SocketBuffer {
   buffer: Buffer;
@@ -20,34 +14,26 @@ interface SocketBuffer {
 
 @Injectable()
 export class TcpServerService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(TcpServerService.name);
   private servers: Map<number, net.Server> = new Map();
   private socketBuffers: Map<SocketWithMeta, SocketBuffer> = new Map();
-  private isShuttingDown = false;
   private connections = new Map<string, net.Socket>();
 
-
-
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    private readonly logger: ExtendedLoggerService,
     private configService: ConfigService,
     private protocolFactory: ProtocolFactory,
     private readonly commonService: CommonService,
+    private readonly dataForwarder: ForwarderService,
   ) { }
 
-
-
   async onModuleInit() {
-
     const ports = this.protocolFactory.getAllPorts();
-
     for (const port of ports) {
       await this.startServer(port);
     }
   }
 
   async onModuleDestroy() {
-    this.isShuttingDown = true;
     await this.stopAllServers();
   }
 
@@ -79,7 +65,7 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
 
     await new Promise<void>((resolve, reject) => {
       server.listen(port, '0.0.0.0', () => {
-        this.logger.log(`TCP Server started on port ${port} for protocol ${protocol}`);
+        this.logger.log(`✅ ${protocol} protocol listening on port ${port}`);
         resolve();
       });
 
@@ -87,20 +73,17 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.servers.set(port, server);
-    
+
   }
 
   /**
    * Handle new socket connection
    */
   private handleConnection(socket: SocketWithMeta, port: number, protocol: string): void {
-    const remoteAddress = socket.remoteAddress || 'unknown';
-    const remotePort = socket.remotePort || 0;
-    const connectionId = `${remoteAddress}:${remotePort}`;
-
-    // this.logger.debug(`New connection from ${connectionId} on port ${port}`);
-
+    const connectionId = this.getConnectionId(socket);
     this.connections.set(connectionId, socket);
+
+    this.logger.debug(`New connection from ${connectionId} on port ${port} for protocol ${protocol}`); // TODO: protocol needs to be verified
 
     // Initialize buffer for this socket
     this.socketBuffers.set(socket, { buffer: Buffer.alloc(0) });
@@ -109,36 +92,12 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     // metrics.totalConnections.inc({ protocol, port: port.toString() });
     // metrics.activeConnections.inc({ protocol, port: port.toString() });
 
-    // Socket configuration
-    socket.setKeepAlive(true, this.configService.get<number>('app.connection.keepAliveTimeout', 120000));
-    socket.setNoDelay(true);
-    socket.setTimeout(this.configService.get<number>('app.connection.socketTimeout', 300000));
-
-    // Initialize socket metadata
-    socket.meta = {
-      connectionId,
-      isAuthorized: false,
-      createdAt: new Date(),
-    };
-
+    this.configureSocket(socket, connectionId);
 
     // Handle incoming data
     socket.on('data', async (data: Buffer) => {
       try {
-        // Store connection when data is received
-        this.connections.set(connectionId, socket);
-
-        const parsedData = await this.handleData(socket, data, port, protocol);
-        console.log('---parsedData---', JSON.stringify(parsedData, null, 2));
-        // Route to appropriate protocol processor based on port
-        if (parsedData) {
-          const processFunc = this.protocolFactory.getProcessByPort(port);
-          if (processFunc) {
-            await processFunc(socket, parsedData, port);
-          } else {
-            this.logger.warn(`No process function found for port ${port}`);
-          }
-        }
+        this.handleData(socket, data, port, protocol);
       } catch (error) {
         this.logger.error('Error handling socket data', (error as Error).stack);
       }
@@ -154,15 +113,35 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     // Handle socket error
     socket.on('error', (error: Error) => {
       this.logger.error(`Socket error for ${connectionId}`, error.message);
-      
+
     });
 
     // Handle timeout
     socket.on('timeout', () => {
       this.logger.warn(`Socket timeout for ${connectionId}`);
       socket.destroy();
-      
+
     });
+  }
+
+  private configureSocket(socket: SocketWithMeta, connectionId: string) {
+    socket.setKeepAlive(true, this.configService.get<number>('app.connection.keepAliveTimeout', 120000));
+    socket.setNoDelay(true);
+    socket.setTimeout(this.configService.get<number>('app.connection.socketTimeout', 300000));
+
+    // Initialize socket metadata
+    socket.meta = {
+      connectionId,
+      isAuthorized: false,
+      createdAt: new Date(),
+    };
+  }
+
+  private getConnectionId(socket: SocketWithMeta) {
+    const remoteAddress = socket.remoteAddress || 'unknown';
+    const remotePort = socket.remotePort || 0;
+    const connectionId = `${remoteAddress}:${remotePort}`;
+    return connectionId;
   }
 
   /**
@@ -181,65 +160,69 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     // Append new data to buffer
     socketBuffer.buffer = Buffer.concat([socketBuffer.buffer, data]);
 
+    this.logger.log(`${socket.remoteAddress} << ${data.toString('hex')}`);
+
     // Get decoder based on port
     const decoder = this.protocolFactory.getDecoderByPort(port);
-    if (!decoder) return null;
+    if (!decoder) {
+      this.logger.error(`No decoder found for port ${port}`);
+      return null;
+    };
 
     const result = {
       packetsProcessed: 0,
       packetTypes: [] as string[],
-      deviceData: [] as any[],
+      deviceData: [] as DeviceData[],
     };
 
     // Process all complete packets in buffer
     while (decoder.hasCompletePacket(socketBuffer.buffer)) {
-      const packetLength = decoder.getPacketLength(socketBuffer.buffer);
-      if (packetLength === 0) break;
+      const length = decoder.getPacketLength(socketBuffer.buffer);
 
-      const packetData = socketBuffer.buffer.slice(0, packetLength);
-      socketBuffer.buffer = socketBuffer.buffer.slice(packetLength);
+      if (length === 0) break;
+
+      const packet = socketBuffer.buffer.slice(0, length);
+      socketBuffer.buffer = socketBuffer.buffer.slice(length);
 
       try {
-        // Decode packet
-        const decodedPacket = decoder.decode(packetData, socket);
-        if (!decodedPacket) continue;
+        const data = await decoder.decode(packet, socket);
 
+        if (!data) {
+          this.logger.log(`Unable to decode packet from ${socket.remoteAddress}`);
+          continue;
+        }
+
+        // Update last packet timestamp
+        socket.meta.lastPacketAt = new Date();
+
+        // Update result stats
         result.packetsProcessed++;
-        result.packetTypes.push(decodedPacket.type);
-
-        // Store IMEI for future packets in both socketBuffer and socket.meta
-        if (decodedPacket.imei) {
-          socketBuffer.imei = decodedPacket.imei;
-          socket.meta.imei = decodedPacket.imei;
-          socket.meta.lastPacketAt = new Date();
-        }
-
-        // Transform to device data format
-        const deviceData = decoder.transformToDeviceData(decodedPacket);
-        if (deviceData) {
-          result.deviceData.push(deviceData);
-        }
-
-        // Send acknowledgment if required
-        if (decodedPacket.requiresAck) {
-          const ack = decoder.generateAck(decodedPacket);
-          if (ack) {
-            socket.write(ack);
-          }
-        }
+        result.packetTypes.push(data.type);
+        result.deviceData.push(data);
 
       } catch (error) {
         this.logger.error('Error processing packet', (error as Error).stack);
       }
     }
 
-    return result.packetsProcessed > 0 ? result : null;
+    if (result.packetsProcessed > 0) {
+      this.logger.debug(`Processing ${result.packetsProcessed} packets...`);
+      decoder.processData(socket, result, port);
+    }
+
+    for (const data of result.deviceData) {
+      if (
+        data.type === PacketType.LOCATION ||
+        data.type === PacketType.ALARM ||
+        data.type === PacketType.STATUS ||
+        data.type === PacketType.HEARTBEAT) {
+        this.logger.debug(`Forwarding data for IMEI ${data.imei}...`);
+        this.dataForwarder.forwardData(data);
+      }
+    }
+
+    return result;
   }
-
-
-
-
- 
 
   /**
    * Handle socket disconnection
@@ -249,7 +232,7 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
     port: number,
     protocol: string,
     reason: string,
-  ): void {   
+  ): void {
 
     this.connections.delete(socket.meta.connectionId);
     this.commonService.updateDeviceLiveStatus({
@@ -310,7 +293,7 @@ export class TcpServerService implements OnModuleInit, OnModuleDestroy {
   sendCommandbyIMEI(imei: string, command: string): boolean {
     const socket = this.getConnectionByImei(imei);
     if (socket) {
-      
+
       this.protocolFactory.sendCommand(socket as SocketWithMeta, command);
       return true;
     }

@@ -1,26 +1,20 @@
-import { Injectable, OnModuleInit, OnModuleDestroy, Inject } from '@nestjs/common';
-import { ExtendedLoggerService } from '@/modules/logger/logger.interface';
+import { Injectable, OnModuleInit, OnModuleDestroy, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import Redis from 'ioredis';
-import { WINSTON_MODULE_NEST_PROVIDER } from 'nest-winston';
-import { ConnectionInfo, ConnectionStats } from './interfaces/connection.interface';
 import { RedisStarter } from '@utils/redisstart';
 
 @Injectable()
-export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
+export class CacheService implements OnModuleInit, OnModuleDestroy {
+  private readonly logger = new Logger(CacheService.name);
   private redisClient: Redis;
   private readonly TTL = 3600; // 1 hour in seconds
 
   constructor(
-    @Inject(WINSTON_MODULE_NEST_PROVIDER)
-    private readonly logger: ExtendedLoggerService,
     private configService: ConfigService,
   ) {}
 
   async onModuleInit() {
     const redisConfig = this.configService.get('app.redis');
-    
-    // Attempt to connect to Redis
     await this.initializeRedis(redisConfig);
   }
 
@@ -35,6 +29,7 @@ export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
       password: redisConfig.password,
       db: redisConfig.db,
       retryStrategy: (times) => {
+        // Exponential backoff for retries
         const delay = Math.min(times * 50, 2000);
         return delay;
       },
@@ -43,7 +38,7 @@ export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
     });
 
     this.redisClient.on('connect', () => {
-      this.logger.log('Redis connected successfully');
+      this.logger.log('✅ Redis connected');
     });
 
     this.redisClient.on('error', (error) => {
@@ -53,7 +48,6 @@ export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
     try {
       // Attempt connection
       await this.redisClient.connect();
-      this.logger.log('Redis connection established');
     } catch (error) {
       this.logger.warn(
         'Failed to connect to Redis, attempting auto-start',
@@ -101,7 +95,7 @@ export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
       });
 
       this.redisClient.on('connect', () => {
-        this.logger.log('Redis connected successfully');
+        this.logger.log('Redis connected after auto-start');
       });
 
       this.redisClient.on('error', (error) => {
@@ -124,10 +118,6 @@ export class ConnectionManagerService implements OnModuleInit, OnModuleDestroy {
   async onModuleDestroy() {
     await this.redisClient.quit();
   }
-
-
-
-
 
   /**
    * Get the Redis client instance for direct access
